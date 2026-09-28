@@ -1,0 +1,10 @@
+env: dktd
+grid_size: 9
+dim_states: 2
+dim_actions: 1
+num_actions: 5
+
+horizon: 50
+env_split_seed: 2
+train_env_ratio: 0.995
+max_reward: 2  # key pickup (1) + door reached (1)

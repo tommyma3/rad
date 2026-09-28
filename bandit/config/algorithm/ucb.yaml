@@ -1,0 +1,2 @@
+algorithm: dpt_ucb
+exploration_coefficient: 1.0

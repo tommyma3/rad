@@ -1,0 +1,22 @@
+[project]
+name = "rad-gridworld"
+version = "0.1.0"
+description = "AD and RAD collection, training, and inference for gridworld"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "numpy>=2.1",
+    "torch>=2.12.0",
+    "einops>=0.8",
+    "h5py>=3.12",
+    "pyyaml>=6.0",
+    "tensorboard>=2.18",
+    "gymnasium>=1.2.3",
+    "stable-baselines3>=2.8.0",
+    "transformers>=5.10.1",
+    "matplotlib>=3.10.9",
+    "tqdm>=4.67",
+]
+
+[tool.uv]
+package = false
