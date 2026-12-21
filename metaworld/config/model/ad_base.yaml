@@ -11,7 +11,7 @@ weight_decay: 0.01
 # eval & logging
 summary_interval: 1000
 eval_interval: 10000
-gen_interval: 10000
+gen_interval: 200000
 ckpt_interval: 10000
 
 train_n_stream: 100

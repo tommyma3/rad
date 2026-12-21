@@ -19,76 +19,59 @@ from pathlib import Path
 
 
 def _trajectory_path(config, traj_dir, mode):
-    if mode not in ("train", "test"):
-        raise ValueError(f"Invalid Meta-World dataset mode: {mode}")
+    if mode not in ('train', 'test'):
+        raise ValueError(f'Invalid Meta-World dataset mode: {mode}')
     root = Path(traj_dir)
-    if root.name != config["task"]:
-        root = root / config["task"]
-    if mode == "test":
-        root = root / "test"
-    return root / f"{get_traj_file_name(config)}.hdf5"
+    if root.name != config['task']:
+        root = root / config['task']
+    if mode == 'test':
+        root = root / 'test'
+    return root / f'{get_traj_file_name(config)}.hdf5'
 
 
 def _load_trajectory_arrays(config, traj_dir, mode, n_seed, n_stream, source_timesteps):
     states, actions, rewards, next_states = [], [], [], []
     file_path = _trajectory_path(config, traj_dir, mode)
-    with h5py.File(file_path, "r") as f:
+    with h5py.File(file_path, 'r') as f:
         group_ids = sorted((int(key) for key in f.keys()))
         if n_seed is not None:
             group_ids = group_ids[:n_seed]
         for group_id in group_ids:
             group = f[str(group_id)]
             states.append(
-                group["states"][()].transpose(1, 0, 2)[
-                    :n_stream, :source_timesteps, : config["dim_obs"]
+                group['states'][()].transpose(1, 0, 2)[
+                    :n_stream, :source_timesteps, :config['dim_obs']
                 ]
             )
             actions.append(
-                group["actions"][()].transpose(1, 0, 2)[:n_stream, :source_timesteps]
+                group['actions'][()].transpose(1, 0, 2)[:n_stream, :source_timesteps]
             )
             rewards.append(
-                group["rewards"][()].transpose(1, 0)[:n_stream, :source_timesteps]
+                group['rewards'][()].transpose(1, 0)[:n_stream, :source_timesteps]
             )
             next_states.append(
-                group["next_states"][()].transpose(1, 0, 2)[
-                    :n_stream, :source_timesteps, : config["dim_obs"]
+                group['next_states'][()].transpose(1, 0, 2)[
+                    :n_stream, :source_timesteps, :config['dim_obs']
                 ]
             )
 
     if not states:
-        raise ValueError(f"No trajectory groups found in {file_path}")
-    return tuple(
-        np.concatenate(values, axis=0)
-        for values in (states, actions, rewards, next_states)
-    )
+        raise ValueError(f'No trajectory groups found in {file_path}')
+    return tuple(np.concatenate(values, axis=0) for values in (states, actions, rewards, next_states))
 
 
 class ADDataset(Dataset):
     """Fixed-length s/a/r token dataset for reward-aware AD."""
 
-    def __init__(
-        self,
-        config,
-        traj_dir,
-        mode="train",
-        n_stream=None,
-        source_timesteps=None,
-        n_seed=None,
-    ):
+    def __init__(self, config, traj_dir, mode='train', n_stream=None, source_timesteps=None, n_seed=None):
         self.config = config
-        self.env = config["env"]
-        self.n_transit = config["n_transit"]
-        self.dynamics = config.get("dynamics", False)
+        self.env = config['env']
+        self.n_transit = config['n_transit']
+        self.dynamics = config.get('dynamics', False)
         if n_seed is None:
-            n_seed = (
-                config.get("train_n_seed")
-                if mode == "train"
-                else config.get("test_n_seed")
-            )
-        self.states, self.actions, self.rewards, self.next_states = (
-            _load_trajectory_arrays(
-                config, traj_dir, mode, n_seed, n_stream, source_timesteps
-            )
+            n_seed = config.get('train_n_seed') if mode == 'train' else config.get('test_n_seed')
+        self.states, self.actions, self.rewards, self.next_states = _load_trajectory_arrays(
+            config, traj_dir, mode, n_seed, n_stream, source_timesteps
         )
 
     def __len__(self):
@@ -100,19 +83,17 @@ class ADDataset(Dataset):
 
         end_idx = transition_idx + self.n_transit
         traj = {
-            "states": self.states[history_idx, transition_idx:end_idx],
-            "actions": self.actions[history_idx, transition_idx:end_idx],
-            "rewards": self.rewards[history_idx, transition_idx:end_idx],
-            "next_states": self.next_states[history_idx, transition_idx:end_idx],
+            'states': self.states[history_idx, transition_idx:end_idx],
+            'actions': self.actions[history_idx, transition_idx:end_idx],
+            'rewards': self.rewards[history_idx, transition_idx:end_idx],
+            'next_states': self.next_states[history_idx, transition_idx:end_idx],
         }
 
         if self.dynamics:
-            traj.update(
-                {
-                    "target_next_states": self.next_states[history_idx, end_idx - 1],
-                    "target_rewards": self.rewards[history_idx, end_idx - 1],
-                }
-            )
+            traj.update({
+                'target_next_states': self.next_states[history_idx, end_idx - 1],
+                'target_rewards': self.rewards[history_idx, end_idx - 1],
+            })
 
         return traj
 
@@ -127,13 +108,7 @@ class LengthGroupedSampler(Sampler[List[tuple]]):
     mutable dataset state.
     """
 
-    def __init__(
-        self,
-        dataset: "RADDataset",
-        batch_size: int,
-        shuffle: bool = True,
-        drop_last: bool = False,
-    ):
+    def __init__(self, dataset: 'RADDataset', batch_size: int, shuffle: bool = True, drop_last: bool = False):
         self.dataset = dataset
         self.batch_size = batch_size
         self.shuffle = shuffle
@@ -164,7 +139,7 @@ class LengthGroupedSampler(Sampler[List[tuple]]):
         idx = 0
         for category in categories:
             count = category_counts[category]
-            self.length_categories[category] = indices[idx : idx + count]
+            self.length_categories[category] = indices[idx:idx + count]
             idx += count
 
     def __iter__(self) -> Iterator[List[tuple]]:
@@ -177,7 +152,7 @@ class LengthGroupedSampler(Sampler[List[tuple]]):
                 random.shuffle(indices)
 
             for i in range(0, len(indices), self.batch_size):
-                batch = indices[i : i + self.batch_size]
+                batch = indices[i:i + self.batch_size]
                 if len(batch) == self.batch_size or not self.drop_last:
                     all_batches.append((category, batch))
 
@@ -194,14 +169,16 @@ class LengthGroupedSampler(Sampler[List[tuple]]):
 
 
 class CompressionBucketBatchSampler(Sampler[List[tuple]]):
+    """
+    Batch sampler for RAD fixed compression-count training.
 
-    def __init__(
-        self,
-        dataset: "RADDataset",
-        batch_size: int,
-        shuffle: bool = True,
-        drop_last: bool = False,
-    ):
+    Each batch uses one compression-count bucket, so every item has the same
+    context length and the collate path does not pad mixed sequence lengths.
+    The bucket distribution is read lazily from the dataset on each yielded
+    batch, so curriculum updates take effect without waiting for a full epoch.
+    """
+
+    def __init__(self, dataset: 'RADDataset', batch_size: int, shuffle: bool = True, drop_last: bool = False):
         self.dataset = dataset
         self.batch_size = batch_size
         self.shuffle = shuffle
@@ -223,9 +200,7 @@ class CompressionBucketBatchSampler(Sampler[List[tuple]]):
                 batch = [random.randrange(n_samples) for _ in range(curr_batch_size)]
             else:
                 start = batch_idx * self.batch_size
-                batch = [
-                    idx % n_samples for idx in range(start, start + curr_batch_size)
-                ]
+                batch = [idx % n_samples for idx in range(start, start + curr_batch_size)]
 
             yield [(bucket, idx) for idx in batch]
 
@@ -249,61 +224,39 @@ class RADDataset(Dataset):
     dynamically updated during training to prevent catastrophic forgetting.
     """
 
-    def __init__(
-        self,
-        config,
-        traj_dir,
-        mode="train",
-        n_stream=None,
-        source_timesteps=None,
-        n_seed=None,
-    ):
+    def __init__(self, config, traj_dir, mode='train', n_stream=None, source_timesteps=None, n_seed=None):
         self.config = config
-        self.env = config["env"]
-        self.n_transit = config[
-            "n_transit"
-        ]  # Environment timesteps, represented by 3 tokens each
-        self.n_compress_tokens = config.get("n_compress_tokens", 40)
+        self.env = config['env']
+        self.n_transit = config['n_transit']  # Environment timesteps, represented by 3 tokens each
+        self.n_compress_tokens = config.get('n_compress_tokens', 40)
         if self.n_compress_tokens % 3 != 0:
-            raise ValueError(
-                "n_compress_tokens must be divisible by 3 for fixed RAD buckets"
-            )
+            raise ValueError('n_compress_tokens must be divisible by 3 for fixed RAD buckets')
         self.compress_timesteps = self.n_compress_tokens // 3
-        self.always_use_latent_prefix = config.get("always_use_latent_prefix", False)
-        self.short_memory_keep = config.get(
-            "short_memory_keep", max(1, self.compress_timesteps)
-        )
-        self.max_compressions = config.get("max_compressions", None)
-        self.dynamics = config.get("dynamics", False)
+        self.always_use_latent_prefix = config.get('always_use_latent_prefix', False)
+        self.short_memory_keep = config.get('short_memory_keep', max(1, self.compress_timesteps))
+        self.max_compressions = config.get('max_compressions', None)
+        self.dynamics = config.get('dynamics', False)
 
         # Context length distribution
-        self.min_context = config.get("min_context_length", 50)
-        self.max_context = config.get("max_context_length", 800)
+        self.min_context = config.get('min_context_length', 50)
+        self.max_context = config.get('max_context_length', 800)
 
         # Length distribution (for curriculum)
         default_distribution = {
-            "short": 0.2,  # No compression (50-200)
-            "medium": 0.3,  # 1 compression (250-400)
-            "long": 0.3,  # 2-3 compressions (450-700)
-            "very_long": 0.2,  # 4+ compressions (750-1000)
+            'short': 0.2,      # No compression (50-200)
+            'medium': 0.3,     # 1 compression (250-400)
+            'long': 0.3,       # 2-3 compressions (450-700)
+            'very_long': 0.2,  # 4+ compressions (750-1000)
         }
-        self.length_distribution = config.get(
-            "length_distribution", default_distribution
-        ).copy()
+        self.length_distribution = config.get('length_distribution', default_distribution).copy()
 
         # Validate distribution sums to 1.0
         self._validate_distribution(self.length_distribution)
 
         if n_seed is None:
-            n_seed = (
-                config.get("train_n_seed")
-                if mode == "train"
-                else config.get("test_n_seed")
-            )
-        self.states, self.actions, self.rewards, loaded_next_states = (
-            _load_trajectory_arrays(
-                config, traj_dir, mode, n_seed, n_stream, source_timesteps
-            )
+            n_seed = config.get('train_n_seed') if mode == 'train' else config.get('test_n_seed')
+        self.states, self.actions, self.rewards, loaded_next_states = _load_trajectory_arrays(
+            config, traj_dir, mode, n_seed, n_stream, source_timesteps
         )
         self.next_states = loaded_next_states if self.dynamics else None
 
@@ -316,9 +269,7 @@ class RADDataset(Dataset):
     def _validate_distribution(self, dist):
         """Validate that distribution sums to 1.0."""
         total_prob = sum(dist.values())
-        assert abs(total_prob - 1.0) < 1e-6, (
-            f"Length distribution must sum to 1.0, got {total_prob}"
-        )
+        assert abs(total_prob - 1.0) < 1e-6, f"Length distribution must sum to 1.0, got {total_prob}"
 
     def update_length_distribution(self, new_distribution):
         """
@@ -353,9 +304,7 @@ class RADDataset(Dataset):
         memory window under RAD's recurrent compression rule.
         """
         if n_compressions < 0:
-            raise ValueError(
-                f"n_compressions must be non-negative, got {n_compressions}"
-            )
+            raise ValueError(f'n_compressions must be non-negative, got {n_compressions}')
 
         first_capacity = self._first_memory_capacity()
         if n_compressions == 0:
@@ -365,10 +314,7 @@ class RADDataset(Dataset):
         return first_capacity + n_compressions * refill
 
     def _bucket_length_for_compressions(self, n_compressions):
-        return min(
-            self._raw_bucket_length_for_compressions(n_compressions),
-            self.max_bucket_context,
-        )
+        return min(self._raw_bucket_length_for_compressions(n_compressions), self.max_bucket_context)
 
     def _available_compression_buckets(self):
         """Return valid compression-count buckets for current data/config limits."""
@@ -398,11 +344,11 @@ class RADDataset(Dataset):
         bucket_probs = {bucket: 0.0 for bucket in buckets}
 
         category_ranges = {
-            "short": (0, 0),
-            "medium": (1, 2),
-            "long": (3, 8),
-            "very_long": (9, None),
-            "extended": (9, None),
+            'short': (0, 0),
+            'medium': (1, 2),
+            'long': (3, 8),
+            'very_long': (9, None),
+            'extended': (9, None),
         }
 
         for category, prob in self.length_distribution.items():
@@ -455,19 +401,19 @@ class RADDataset(Dataset):
         for category, prob in self.length_distribution.items():
             cumulative += prob
             if r < cumulative:
-                if category == "short":
+                if category == 'short':
                     # No compression needed (fits in n_transit)
                     low, high = 20, min(self.n_transit - 1, 50)
-                elif category == "medium":
+                elif category == 'medium':
                     # 1-2 compressions
                     low, high = self.n_transit, min(150, self.max_context)
-                elif category == "long":
+                elif category == 'long':
                     # 3-8 compressions
                     low, high = 200, min(400, self.max_context)
-                elif category == "very_long":
+                elif category == 'very_long':
                     # 10+ compressions
                     low, high = 500, self.max_context
-                elif category == "extended":
+                elif category == 'extended':
                     # Maximum compressions (requires longer dataset)
                     low, high = 800, self.max_context
                 else:
@@ -487,15 +433,15 @@ class RADDataset(Dataset):
         """Sample context length for a specific length category."""
         max_available = self.seq_length
 
-        if category == "short":
+        if category == 'short':
             low, high = 20, min(self.n_transit - 1, 50)
-        elif category == "medium":
+        elif category == 'medium':
             low, high = self.n_transit, min(150, self.max_context)
-        elif category == "long":
+        elif category == 'long':
             low, high = 200, min(400, self.max_context)
-        elif category == "very_long":
+        elif category == 'very_long':
             low, high = 500, self.max_context
-        elif category == "extended":
+        elif category == 'extended':
             low, high = 800, self.max_context
         else:
             low, high = self.min_context, self.max_context
@@ -523,9 +469,7 @@ class RADDataset(Dataset):
         elif category is not None:
             context_length = self._sample_context_length_for_category(category)
         elif self._current_batch_category is not None:
-            context_length = self._sample_context_length_for_category(
-                self._current_batch_category
-            )
+            context_length = self._sample_context_length_for_category(self._current_batch_category)
         else:
             context_length = self._sample_context_length()
 
@@ -541,19 +485,17 @@ class RADDataset(Dataset):
         start_idx = end_idx - context_length
 
         traj = {
-            "states": self.states[history_idx, start_idx:end_idx],
-            "actions": self.actions[history_idx, start_idx:end_idx],
-            "rewards": self.rewards[history_idx, start_idx:end_idx],
-            "context_length": context_length,  # For logging/debugging
+            'states': self.states[history_idx, start_idx:end_idx],
+            'actions': self.actions[history_idx, start_idx:end_idx],
+            'rewards': self.rewards[history_idx, start_idx:end_idx],
+            'context_length': context_length,  # For logging/debugging
         }
 
         if self.dynamics:
-            traj.update(
-                {
-                    "target_next_states": self.next_states[history_idx, end_idx - 1],
-                    "target_rewards": self.rewards[history_idx, end_idx - 1],
-                }
-            )
+            traj.update({
+                'target_next_states': self.next_states[history_idx, end_idx - 1],
+                'target_rewards': self.rewards[history_idx, end_idx - 1],
+            })
 
         return traj
 
@@ -566,29 +508,15 @@ class CompressionPretrainDataset(Dataset):
     No query states or target actions needed - just sequences to compress and reconstruct.
     """
 
-    def __init__(
-        self,
-        config,
-        traj_dir,
-        mode="train",
-        n_stream=None,
-        source_timesteps=None,
-        n_seed=None,
-    ):
+    def __init__(self, config, traj_dir, mode='train', n_stream=None, source_timesteps=None, n_seed=None):
         self.config = config
-        self.env = config["env"]
-        self.window_size = config["n_transit"]  # Environment timesteps to compress
-        self.dynamics = config.get("dynamics", False)
+        self.env = config['env']
+        self.window_size = config['n_transit']  # Environment timesteps to compress
+        self.dynamics = config.get('dynamics', False)
         if n_seed is None:
-            n_seed = (
-                config.get("train_n_seed")
-                if mode == "train"
-                else config.get("test_n_seed")
-            )
-        self.states, self.actions, self.rewards, self.next_states = (
-            _load_trajectory_arrays(
-                config, traj_dir, mode, n_seed, n_stream, source_timesteps
-            )
+            n_seed = config.get('train_n_seed') if mode == 'train' else config.get('test_n_seed')
+        self.states, self.actions, self.rewards, self.next_states = _load_trajectory_arrays(
+            config, traj_dir, mode, n_seed, n_stream, source_timesteps
         )
 
         self.seq_length = self.states.shape[1]
@@ -606,10 +534,10 @@ class CompressionPretrainDataset(Dataset):
         end_idx = start_idx + self.window_size
 
         traj = {
-            "states": self.states[history_idx, start_idx:end_idx],
-            "actions": self.actions[history_idx, start_idx:end_idx],
-            "rewards": self.rewards[history_idx, start_idx:end_idx],
-            "next_states": self.next_states[history_idx, start_idx:end_idx],
+            'states': self.states[history_idx, start_idx:end_idx],
+            'actions': self.actions[history_idx, start_idx:end_idx],
+            'rewards': self.rewards[history_idx, start_idx:end_idx],
+            'next_states': self.next_states[history_idx, start_idx:end_idx],
         }
 
         return traj

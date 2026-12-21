@@ -1,7 +1,7 @@
 # AD and RAD
 
-Core code for Algorithm Distillation (AD) and Recurrent Algorithm Distillation
-(RAD): source-learning history collection, policy training, compression
+Core code Recurrent Algorithm Distillation
+(RAD) (https://arxiv.org/abs/2609.35333): source-learning history collection, policy training, compression
 pretraining, and online inference.
 
 | Folder | Environments | Source learner |

@@ -2,12 +2,17 @@
 Fine-tuning script for Recurrent Algorithm Distillation (RAD).
 
 This script fine-tunes the full RAD system (compression + AD) after pre-training
-the compression transformer. Supports single-GPU/CPU training and curriculum learning.
+the compression transformer. Supports multi-GPU training and curriculum learning.
 
 Usage:
-    python train_rad.py
+    accelerate launch train_rad.py
 
-Pass --cpu to train on CPU.
+For multi-GPU:
+    accelerate launch --multi_gpu --num_processes=N train_rad.py
+
+With config:
+    accelerate config  # First time setup
+    accelerate launch train_rad.py
 """
 
 from datetime import datetime
@@ -18,7 +23,8 @@ import argparse
 import gc
 
 import yaml
-from utils import set_seed
+from accelerate import Accelerator
+from accelerate.utils import set_seed
 
 import yaml
 import torch
@@ -41,24 +47,21 @@ from optimizer_utils import (
     freeze_reconstruction_decoder_for_finetuning,
 )
 
-CHECKPOINT_FORMAT = "metaworld-sar-v1"
+CHECKPOINT_FORMAT = 'metaworld-sar-v1'
 
 
 def configure_torch_runtime(config):
-    matmul_precision = config.get("float32_matmul_precision", "high")
+    matmul_precision = config.get('float32_matmul_precision', 'high')
     if matmul_precision:
         torch.set_float32_matmul_precision(matmul_precision)
-        config["float32_matmul_precision"] = matmul_precision
+        config['float32_matmul_precision'] = matmul_precision
 
-    if config.get("torch_compile", False) and config.get(
-        "torch_compile_cudagraph_skip_dynamic_graphs", True
-    ):
+    if config.get('torch_compile', False) and config.get('torch_compile_cudagraph_skip_dynamic_graphs', True):
         try:
             import importlib
-
-            inductor_config = importlib.import_module("torch._inductor.config")
+            inductor_config = importlib.import_module('torch._inductor.config')
             inductor_config.triton.cudagraph_skip_dynamic_graphs = True
-            config["torch_compile_cudagraph_skip_dynamic_graphs"] = True
+            config['torch_compile_cudagraph_skip_dynamic_graphs'] = True
         except Exception:
             pass
 
@@ -69,54 +72,50 @@ def rad_collate_fn(batch):
     Handles sequences of different lengths by padding.
     """
     # Find max context length in batch
-    max_context_len = max(item["states"].shape[0] for item in batch)
+    max_context_len = max(item['states'].shape[0] for item in batch)
 
     batch_size = len(batch)
-    dim_state = batch[0]["states"].shape[1]
+    dim_state = batch[0]['states'].shape[1]
 
     # Initialize padded arrays
     states = np.zeros((batch_size, max_context_len, dim_state), dtype=np.float32)
-    dim_action = batch[0]["actions"].shape[1]
+    dim_action = batch[0]['actions'].shape[1]
     actions = np.zeros((batch_size, max_context_len, dim_action), dtype=np.float32)
     rewards = np.zeros((batch_size, max_context_len), dtype=np.float32)
 
     context_lengths = []
 
     for i, item in enumerate(batch):
-        ctx_len = item["states"].shape[0]
-        states[i, :ctx_len] = item["states"]
-        actions[i, :ctx_len] = item["actions"]
-        rewards[i, :ctx_len] = item["rewards"]
+        ctx_len = item['states'].shape[0]
+        states[i, :ctx_len] = item['states']
+        actions[i, :ctx_len] = item['actions']
+        rewards[i, :ctx_len] = item['rewards']
 
         context_lengths.append(ctx_len)
 
     res = {
-        "states": torch.tensor(states, requires_grad=False, dtype=torch.float),
-        "actions": torch.tensor(actions, requires_grad=False, dtype=torch.float),
-        "rewards": torch.tensor(rewards, dtype=torch.float, requires_grad=False),
-        "context_lengths": torch.tensor(
-            context_lengths, dtype=torch.long
-        ),  # For masking
+        'states': torch.tensor(states, requires_grad=False, dtype=torch.float),
+        'actions': torch.tensor(actions, requires_grad=False, dtype=torch.float),
+        'rewards': torch.tensor(rewards, dtype=torch.float, requires_grad=False),
+        'context_lengths': torch.tensor(context_lengths, dtype=torch.long),  # For masking
     }
 
     return res
 
 
-def get_rad_data_loader(
-    dataset, batch_size, config, shuffle=True, use_length_grouping=True
-):
+def get_rad_data_loader(dataset, batch_size, config, shuffle=True, use_length_grouping=True):
     """Data loader for RAD with variable-length collate function."""
     from torch.utils.data import DataLoader
     from dataset import CompressionBucketBatchSampler, LengthGroupedSampler
 
     collate_fn = rad_collate_fn
-    num_workers = config.get("num_workers", 0)
-    batching_strategy = config.get("rad_batching_strategy", "length_grouped")
+    num_workers = config.get('num_workers', 0)
+    batching_strategy = config.get('rad_batching_strategy', 'length_grouped')
 
-    if batching_strategy not in ("compression_buckets", "length_grouped", "variable"):
-        raise ValueError(f"Unknown RAD batching strategy: {batching_strategy}")
+    if batching_strategy not in ('compression_buckets', 'length_grouped', 'variable'):
+        raise ValueError(f'Unknown RAD batching strategy: {batching_strategy}')
 
-    if batching_strategy == "compression_buckets":
+    if batching_strategy == 'compression_buckets':
         sampler = CompressionBucketBatchSampler(
             dataset=dataset,
             batch_size=batch_size,
@@ -152,24 +151,23 @@ def get_rad_data_loader(
         shuffle=shuffle,
         collate_fn=collate_fn,
         num_workers=num_workers,
-        persistent_workers=num_workers > 0,
+        persistent_workers=num_workers > 0
     )
-
 
 # Curriculum schedule: (step, max_compressions)
 DEFAULT_CURRICULUM = [
-    (0, 1),  # Start with max 1 compression
-    (10000, 2),  # Allow 2 compressions
-    (25000, 3),  # Allow 3 compressions
-    (40000, None),  # Unlimited
+    (0, 1),       # Start with max 1 compression
+    (10000, 2),   # Allow 2 compressions
+    (25000, 3),   # Allow 3 compressions
+    (40000, None), # Unlimited
 ]
 
 # Default length distributions for each curriculum stage
 DEFAULT_LENGTH_DISTRIBUTIONS = {
-    1: {"short": 0.50, "medium": 0.45, "long": 0.05, "very_long": 0.00},
-    2: {"short": 0.35, "medium": 0.40, "long": 0.20, "very_long": 0.05},
-    3: {"short": 0.25, "medium": 0.30, "long": 0.30, "very_long": 0.15},
-    None: {"short": 0.20, "medium": 0.25, "long": 0.30, "very_long": 0.25},
+    1: {'short': 0.50, 'medium': 0.45, 'long': 0.05, 'very_long': 0.00},
+    2: {'short': 0.35, 'medium': 0.40, 'long': 0.20, 'very_long': 0.05},
+    3: {'short': 0.25, 'medium': 0.30, 'long': 0.30, 'very_long': 0.15},
+    None: {'short': 0.20, 'medium': 0.25, 'long': 0.30, 'very_long': 0.25},
 }
 
 
@@ -180,27 +178,21 @@ def get_curriculum_from_config(config):
     Returns:
         list of tuples: [(step, max_compressions, length_distribution), ...]
     """
-    if "curriculum_schedule" in config:
+    if 'curriculum_schedule' in config:
         curriculum = []
-        for item in config["curriculum_schedule"]:
-            step = item["step"]
-            max_comp = item["max_compressions"]
+        for item in config['curriculum_schedule']:
+            step = item['step']
+            max_comp = item['max_compressions']
             # Get length distribution from config or use default
-            length_dist = item.get(
-                "length_distribution",
-                DEFAULT_LENGTH_DISTRIBUTIONS.get(
-                    max_comp, DEFAULT_LENGTH_DISTRIBUTIONS[None]
-                ),
-            )
+            length_dist = item.get('length_distribution',
+                                   DEFAULT_LENGTH_DISTRIBUTIONS.get(max_comp, DEFAULT_LENGTH_DISTRIBUTIONS[None]))
             curriculum.append((step, max_comp, length_dist))
         return curriculum
     # Default curriculum with default distributions
-    return [
-        (0, 1, DEFAULT_LENGTH_DISTRIBUTIONS[1]),
-        (10000, 2, DEFAULT_LENGTH_DISTRIBUTIONS[2]),
-        (25000, 3, DEFAULT_LENGTH_DISTRIBUTIONS[3]),
-        (40000, None, DEFAULT_LENGTH_DISTRIBUTIONS[None]),
-    ]
+    return [(0, 1, DEFAULT_LENGTH_DISTRIBUTIONS[1]),
+            (10000, 2, DEFAULT_LENGTH_DISTRIBUTIONS[2]),
+            (25000, 3, DEFAULT_LENGTH_DISTRIBUTIONS[3]),
+            (40000, None, DEFAULT_LENGTH_DISTRIBUTIONS[None])]
 
 
 def get_curriculum_max_compressions(step, curriculum):
@@ -233,7 +225,7 @@ def get_curriculum_stage(step, curriculum):
 def normalize_compiled_state_dict(state_dict):
     """Map torch.compile wrapper keys back to the uncompiled checkpoint format."""
     return {
-        key.replace("._orig_mod.", ".").removeprefix("_orig_mod."): value
+        key.replace('._orig_mod.', '.').removeprefix('_orig_mod.'): value
         for key, value in state_dict.items()
     }
 
@@ -245,237 +237,221 @@ def checkpoint_state_dict(model):
 
 def maybe_compile_model(model, config, is_main):
     """Compile tensor-heavy RAD submodules while leaving Python recurrence eager."""
-    if not config.get("torch_compile", False):
+    if not config.get('torch_compile', False):
         return model
 
-    if not hasattr(torch, "compile"):
+    if not hasattr(torch, 'compile'):
         if is_main:
-            print(
-                "WARNING: torch.compile requested but unavailable in this PyTorch build."
-            )
+            print('WARNING: torch.compile requested but unavailable in this PyTorch build.')
         return model
 
-    if config.get("torch_compile_suppress_errors", True):
+    if config.get('torch_compile_suppress_errors', True):
         try:
             import importlib
-
-            dynamo = importlib.import_module("torch._dynamo")
+            dynamo = importlib.import_module('torch._dynamo')
             dynamo.config.suppress_errors = True
         except Exception as exc:
             if is_main:
-                print(f"WARNING: Unable to set torch._dynamo suppress_errors: {exc}")
+                print(f'WARNING: Unable to set torch._dynamo suppress_errors: {exc}')
 
     compile_kwargs = {
-        "mode": config.get("torch_compile_mode", "reduce-overhead"),
-        "fullgraph": bool(config.get("torch_compile_fullgraph", False)),
-        "dynamic": bool(config.get("torch_compile_dynamic", True)),
+        'mode': config.get('torch_compile_mode', 'reduce-overhead'),
+        'fullgraph': bool(config.get('torch_compile_fullgraph', False)),
+        'dynamic': bool(config.get('torch_compile_dynamic', True)),
     }
-    backend = config.get("torch_compile_backend")
+    backend = config.get('torch_compile_backend')
     if backend:
-        compile_kwargs["backend"] = backend
+        compile_kwargs['backend'] = backend
 
     module_names = config.get(
-        "torch_compile_modules",
-        ["ad_transformer", "compression_transformer"],
+        'torch_compile_modules',
+        ['ad_transformer', 'compression_transformer'],
     )
     compiled_modules = []
     for module_name in module_names:
         if not hasattr(model, module_name):
             if is_main:
-                print(f"WARNING: Cannot torch.compile missing module: {module_name}")
+                print(f'WARNING: Cannot torch.compile missing module: {module_name}')
             continue
         module = getattr(model, module_name)
         setattr(model, module_name, torch.compile(module, **compile_kwargs))
         compiled_modules.append(module_name)
 
     if is_main:
-        print(f"torch.compile enabled for: {compiled_modules}")
-        print(f"torch.compile kwargs: {compile_kwargs}")
+        print(f'torch.compile enabled for: {compiled_modules}')
+        print(f'torch.compile kwargs: {compile_kwargs}')
 
     return model
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--pretrain_ckpt",
-        type=str,
-        default=None,
-        help="Path to pre-trained compression checkpoint",
-    )
-    parser.add_argument(
-        "--no_curriculum", action="store_true", help="Disable curriculum learning"
-    )
-    parser.add_argument(
-        "--config",
-        type=str,
-        default="rad_ml1",
-        help="Model config name (without .yaml extension)",
-    )
-    parser.add_argument("--cpu", action="store_true", help="Train on CPU")
+    parser.add_argument('--pretrain_ckpt', type=str, default=None,
+                       help='Path to pre-trained compression checkpoint')
+    parser.add_argument('--no_curriculum', action='store_true',
+                       help='Disable curriculum learning')
+    parser.add_argument('--config', type=str, default='rad_ml1',
+                       help='Model config name (without .yaml extension)')
+    parser.add_argument('--traj-dir', help='History root (defaults to traj_dir in config or ./datasets)')
     args = parser.parse_args()
 
-    multiprocessing.set_start_method("spawn", force=True)
+    multiprocessing.set_start_method('spawn', force=True)
 
-    config = get_config("./config/env/ml1.yaml")
-    config.update(get_config("./config/algorithm/ppo_ml1.yaml"))
-    config.update(get_config(f"./config/model/{args.config}.yaml"))
+    config = get_config('./config/env/ml1.yaml')
+    config.update(get_config('./config/algorithm/ppo_ml1.yaml'))
+    config.update(get_config(f'./config/model/{args.config}.yaml'))
 
     # Set seed for reproducibility
-    set_seed(config.get("seed", 42))
+    set_seed(config.get('seed', 42))
 
-    runs_root = config.get("runs_root", "./runs")
+    runs_root = config.get('runs_root', './runs')
     default_run_name = f"RAD-ml1-{config['task']}-seed{config['mw_seed']}"
-    run_name = config.get("run_name", default_run_name)
+    run_name = config.get('run_name', default_run_name)
     log_dir = path.join(runs_root, run_name)
 
     # Check if already exists
-    config_save_path = path.join(log_dir, "config.yaml")
+    config_save_path = path.join(log_dir, 'config.yaml')
     try:
-        with open(config_save_path, "r") as f:
+        with open(config_save_path, 'r') as f:
             f.read(1)
             config_exists = True
     except FileNotFoundError:
         config_exists = False
 
     if config_exists:
-        print(f"WARNING: {log_dir} already exists. Will resume if checkpoint exists.")
+        print(f'WARNING: {log_dir} already exists. Will resume if checkpoint exists.')
 
-    config["log_dir"] = log_dir
-    config["traj_dir"] = "./datasets"
-    config["mixed_precision"] = config.get("mixed_precision", "bf16")
+    config['log_dir'] = log_dir
+    config['traj_dir'] = args.traj_dir or config.get('traj_dir', './datasets')
+    config['mixed_precision'] = config.get('mixed_precision', 'bf16')
     configure_torch_runtime(config)
-    progress_interval = max(1, int(config.get("progress_interval", 50)))
-    in_context_eval_episodes = max(1, int(config.get("in_context_eval_episodes", 100)))
+    progress_interval = max(1, int(config.get('progress_interval', 50)))
+    in_context_eval_episodes = max(1, int(config.get('in_context_eval_episodes', 100)))
 
     # Curriculum settings - load from config or use default
     use_curriculum = not args.no_curriculum
-    curriculum = (
-        get_curriculum_from_config(config)
-        if use_curriculum
-        else [(0, None, DEFAULT_LENGTH_DISTRIBUTIONS[None])]
+    curriculum = get_curriculum_from_config(config) if use_curriculum else [(0, None, DEFAULT_LENGTH_DISTRIBUTIONS[None])]
+
+    # Initialize accelerator for multi-GPU support
+    accelerator = Accelerator(
+        mixed_precision=config['mixed_precision'],
+        gradient_accumulation_steps=config.get('gradient_accumulation_steps', 1),
     )
 
-    config["device"] = torch.device(
-        "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
-    )
-    if config["device"].type == "cpu":
-        config["mixed_precision"] = "no"
-        config["torch_compile"] = False
-    if config["mixed_precision"] not in ("no", "fp16", "bf16"):
-        raise ValueError("mixed_precision must be no, fp16, or bf16")
-    if config.get("gradient_accumulation_steps", 1) != 1:
-        raise ValueError("This trainer requires gradient_accumulation_steps=1")
-    scaler = torch.amp.GradScaler("cuda", enabled=config["mixed_precision"] == "fp16")
+    config['device'] = accelerator.device
 
-    os.makedirs(log_dir, exist_ok=True)
-    writer = SummaryWriter(log_dir, flush_secs=15)
-    print(f"Using Device: {config['device']}")
-    print(f"Curriculum enabled: {use_curriculum}")
-    print(f"Curriculum schedule: {curriculum}")
-    print(f"Max context length: {config.get('max_context_length', 800)}")
-    print(f"Train source timesteps: {config.get('train_source_timesteps', 1000)}")
-    print(f"Train timesteps: {config.get('train_timesteps', 100000)}")
-    print(
-        f"RAD batching strategy: {config.get('rad_batching_strategy', 'length_grouped')}"
-    )
+    # Only main process prints and logs
+    is_main = accelerator.is_main_process
 
-    # Save config
-    config_save_path = path.join(log_dir, "config.yaml")
-    with open(config_save_path, "w") as f:
-        yaml.dump(config, f)
+    if is_main:
+        os.makedirs(log_dir, exist_ok=True)
+        writer = SummaryWriter(log_dir, flush_secs=15)
+        print(f'Using Device: {config["device"]}')
+        print(f'Number of processes: {accelerator.num_processes}')
+        print(f'Curriculum enabled: {use_curriculum}')
+        print(f'Curriculum schedule: {curriculum}')
+        print(f'Max context length: {config.get("max_context_length", 800)}')
+        print(f'Train source timesteps: {config.get("train_source_timesteps", 1000)}')
+        print(f'Train timesteps: {config.get("train_timesteps", 100000)}')
+        print(f'RAD batching strategy: {config.get("rad_batching_strategy", "length_grouped")}')
+
+        # Save config
+        config_save_path = path.join(log_dir, 'config.yaml')
+        with open(config_save_path, 'w') as f:
+            yaml.dump(config, f)
 
     # Create model
-    model = MODEL[config["model"]](config).to(config["device"])
+    model = MODEL[config['model']](config)
 
     # Load pre-trained compression if available
     if args.pretrain_ckpt:
-        print(f"Loading pre-trained compression from {args.pretrain_ckpt}")
+        if is_main:
+            print(f'Loading pre-trained compression from {args.pretrain_ckpt}')
         model.load_pretrained_compression(args.pretrain_ckpt)
     else:
         # Try to find pre-trained checkpoint automatically
         pretrain_run_name = config.get(
-            "pretrain_run_name",
+            'pretrain_run_name',
             f"RAD-pretrain-ml1-{config['task']}",
         )
         pretrain_dir = path.join(runs_root, pretrain_run_name)
-        pretrain_path = path.join(pretrain_dir, "pretrain-final.pt")
+        pretrain_path = path.join(pretrain_dir, 'pretrain-final.pt')
         if path.exists(pretrain_path):
-            print(f"Found pre-trained compression at {pretrain_path}")
+            if is_main:
+                print(f'Found pre-trained compression at {pretrain_path}')
             model.load_pretrained_compression(pretrain_path)
-        else:
-            print("WARNING: No pre-trained compression found. Training from scratch.")
+        elif is_main:
+            print('WARNING: No pre-trained compression found. Training from scratch.')
 
     step = 0
     resume_ckpt = None
-    ckpt_paths = sorted(glob(path.join(config["log_dir"], "ckpt-*.pt")))
+    ckpt_paths = sorted(glob(path.join(config['log_dir'], 'ckpt-*.pt')))
     if len(ckpt_paths) > 0:
         ckpt_path = ckpt_paths[-1]
-        resume_ckpt = torch.load(ckpt_path, map_location=config["device"])
-        if resume_ckpt.get("format") != CHECKPOINT_FORMAT:
+        resume_ckpt = torch.load(ckpt_path, map_location=config['device'])
+        if resume_ckpt.get('format') != CHECKPOINT_FORMAT:
             raise ValueError(
-                f"{ckpt_path} uses the legacy packed-transition checkpoint format; "
-                "start a new run for the state/action/reward token implementation"
+                f'{ckpt_path} uses the legacy packed-transition checkpoint format; '
+                'start a new run for the state/action/reward token implementation'
             )
         load_result = model.load_state_dict(
-            normalize_compiled_state_dict(resume_ckpt["model"]),
+            normalize_compiled_state_dict(resume_ckpt['model']),
             strict=False,
         )
-        step = resume_ckpt["step"]
-        print(f"Model checkpoint loaded from {ckpt_path}")
-        if load_result.missing_keys:
-            print(
-                f"Missing model keys initialized from current config: {load_result.missing_keys}"
-            )
-        if load_result.unexpected_keys:
-            print(f"Unexpected model keys ignored: {load_result.unexpected_keys}")
+        step = resume_ckpt['step']
+        if is_main:
+            print(f'Model checkpoint loaded from {ckpt_path}')
+            if load_result.missing_keys:
+                print(f'Missing model keys initialized from current config: {load_result.missing_keys}')
+            if load_result.unexpected_keys:
+                print(f'Unexpected model keys ignored: {load_result.unexpected_keys}')
 
     # Reconstruction is a compression-pretraining objective only. The decoder
     # remains part of checkpoints, but is not optimized during RAD fine-tuning.
     freeze_reconstruction_decoder_for_finetuning(model)
-    model = maybe_compile_model(model, config, True)
+    model = maybe_compile_model(model, config, is_main)
 
-    load_start_time = datetime.now()
-    print(f"Data loading started at {load_start_time}")
+    if is_main:
+        load_start_time = datetime.now()
+        print(f'Data loading started at {load_start_time}')
 
     # Create datasets
     train_dataset = RADDataset(
         config,
-        config["traj_dir"],
-        "train",
-        config["train_n_stream"],
-        config["train_source_timesteps"],
-        n_seed=config.get("train_n_seed"),
+        config['traj_dir'],
+        'train',
+        config['train_n_stream'],
+        config['train_source_timesteps'],
+        n_seed=config.get('train_n_seed'),
     )
 
-    print(f"Dataset sequence length: {train_dataset.seq_length}")
-    print(f"Number of training histories: {train_dataset.n_histories}")
+    if is_main:
+        print(f'Dataset sequence length: {train_dataset.seq_length}')
+        print(f'Number of training histories: {train_dataset.n_histories}')
 
     if use_curriculum:
         initial_max_comp = get_curriculum_max_compressions(step, curriculum)
         model.set_curriculum(initial_max_comp)
         train_dataset.update_max_compressions(initial_max_comp)
-        train_dataset.update_length_distribution(
-            get_curriculum_length_distribution(step, curriculum)
-        )
+        train_dataset.update_length_distribution(get_curriculum_length_distribution(step, curriculum))
     else:
         train_dataset.update_max_compressions(None)
 
     # Use standard AD dataset for testing (fixed length)
     test_dataset = ADDataset(
         config,
-        config["traj_dir"],
-        "test",
+        config['traj_dir'],
+        'test',
         1,
-        config.get("test_source_timesteps", config["train_source_timesteps"]),
-        n_seed=config.get("test_n_seed", 1),
+        config.get('test_source_timesteps', config['train_source_timesteps']),
+        n_seed=config.get('test_n_seed', 1),
     )
 
     train_dataloader = get_rad_data_loader(
         train_dataset,
-        batch_size=config["train_batch_size"],
+        batch_size=config['train_batch_size'],
         config=config,
-        shuffle=True,
+        shuffle=True
     )
     train_dataloader = next_dataloader(train_dataloader)
 
@@ -485,81 +461,89 @@ if __name__ == "__main__":
 
     test_dataloader = DataLoader(
         test_dataset,
-        batch_size=config["test_batch_size"],
+        batch_size=config['test_batch_size'],
         shuffle=False,
         collate_fn=ad_collate_fn,
         num_workers=0,  # Use main process to avoid worker issues during evaluation
-        persistent_workers=False,
+        persistent_workers=False
     )
 
-    load_end_time = datetime.now()
-    print(f"Data loading ended at {load_end_time}")
-    print(f"Elapsed time: {load_end_time - load_start_time}")
+    if is_main:
+        load_end_time = datetime.now()
+        print(f'Data loading ended at {load_end_time}')
+        print(f'Elapsed time: {load_end_time - load_start_time}')
 
     # Keep the pretrained compressor conservative while allowing the AD core
     # and newly introduced latent interface to adapt at their own rates.
     optimizer_param_groups = build_rad_optimizer_param_groups(model, config)
     optimizer = AdamW(
         optimizer_param_groups,
-        lr=config["lr"],
-        betas=(config["beta1"], config["beta2"]),
-        weight_decay=config["weight_decay"],
+        lr=config['lr'],
+        betas=(config['beta1'], config['beta2']),
+        weight_decay=config['weight_decay'],
     )
-    for group in optimizer_param_groups:
-        parameter_count = sum(parameter.numel() for parameter in group["params"])
-        print(
-            f"Optimizer group {group['group_name']}: "
-            f"lr={group['lr']:.2e}, parameters={parameter_count:,}"
-        )
+    if is_main:
+        for group in optimizer_param_groups:
+            parameter_count = sum(parameter.numel() for parameter in group['params'])
+            print(
+                f"Optimizer group {group['group_name']}: "
+                f"lr={group['lr']:.2e}, parameters={parameter_count:,}"
+            )
 
     # Use curriculum-aware scheduler if curriculum is enabled, otherwise use standard cosine
     if use_curriculum:
         lr_sched = get_curriculum_aware_scheduler(
             optimizer=optimizer,
             curriculum=curriculum,
-            total_steps=config["train_timesteps"],
-            initial_warmup_steps=config.get("num_warmup_steps", 1000),
-            stage_warmup_steps=config.get("stage_warmup_steps", 500),
-            min_lr_ratio=config.get("min_lr_ratio", 0.1),
+            total_steps=config['train_timesteps'],
+            initial_warmup_steps=config.get('num_warmup_steps', 1000),
+            stage_warmup_steps=config.get('stage_warmup_steps', 500),
+            min_lr_ratio=config.get('min_lr_ratio', 0.1),
         )
-        print(f"Using curriculum-aware LR scheduler with stage warmups")
+        if is_main:
+            print(f'Using curriculum-aware LR scheduler with stage warmups')
     else:
         lr_sched = get_cosine_schedule_with_warmup(
-            optimizer, config["num_warmup_steps"], config["train_timesteps"]
+            optimizer,
+            config['num_warmup_steps'],
+            config['train_timesteps']
         )
-        print(f"Using standard cosine LR scheduler")
+        if is_main:
+            print(f'Using standard cosine LR scheduler')
 
     if resume_ckpt is not None:
         try:
-            optimizer.load_state_dict(resume_ckpt["optimizer"])
-            lr_sched.load_state_dict(resume_ckpt["lr_sched"])
-            if "scaler" in resume_ckpt:
-                scaler.load_state_dict(resume_ckpt["scaler"])
+            optimizer.load_state_dict(resume_ckpt['optimizer'])
+            lr_sched.load_state_dict(resume_ckpt['lr_sched'])
             optimizer_state_loaded = True
         except ValueError as exc:
             optimizer_state_loaded = False
-            optimizer_state_error = str(exc)
-        if optimizer_state_loaded:
-            print(f"Optimizer and scheduler checkpoint loaded at step {step}")
-        else:
-            print(
-                f"WARNING: Optimizer/scheduler checkpoint incompatible, reinitializing them: {optimizer_state_error}"
-            )
+        if is_main:
+            if optimizer_state_loaded:
+                print(f'Optimizer and scheduler checkpoint loaded at step {step}')
+            else:
+                print(f'WARNING: Optimizer/scheduler checkpoint incompatible, reinitializing them: {exc}')
 
     # Meta-World keeps its official ML1 test split while using the canonical
     # fixed evaluation-environment lifecycle.
     eval_env_fns = get_ml1_test_env_fns(
         config,
-        max_envs_per_task=config.get("eval_num_test_envs", 4),
+        max_envs_per_task=config.get('eval_num_test_envs', 4),
     )
     if len(eval_env_fns) == 0:
-        raise ValueError("At least one in-context evaluation environment is required")
+        raise ValueError('At least one in-context evaluation environment is required')
     envs = DummyVecEnv(eval_env_fns)
     model.set_obs_space(envs.observation_space)
     model.set_action_space(envs.action_space)
 
-    start_time = datetime.now()
-    print(f"Training started at {start_time}")
+    # Prepare for distributed training
+    model, optimizer, train_dataloader, lr_sched = accelerator.prepare(
+        model, optimizer, train_dataloader, lr_sched
+    )
+
+    if is_main:
+        start_time = datetime.now()
+        print(f'Training started at {start_time}')
 
     # Track compression statistics
     compression_counts = []
@@ -568,19 +552,17 @@ if __name__ == "__main__":
     current_curriculum_stage = -1
 
     # Best model tracking for early stopping / model selection
-    best_final_success_rate = -float("inf")
+    best_final_success_rate = -float('inf')
     best_step = 0
     patience_counter = 0
-    patience = config.get(
-        "early_stopping_patience", 5
-    )  # Number of eval intervals without improvement
-    save_best_model = config.get("save_best_model", True)
+    patience = config.get('early_stopping_patience', 5)  # Number of eval intervals without improvement
+    save_best_model = config.get('save_best_model', True)
 
     # Training loop
-    with tqdm(total=config["train_timesteps"], position=0, leave=True) as pbar:
+    with tqdm(total=config['train_timesteps'], position=0, leave=True, disable=not is_main) as pbar:
         pbar.update(step)
 
-        while step < config["train_timesteps"]:
+        while step < config['train_timesteps']:
             next_step = step + 1
 
             # Update curriculum (model max_compressions AND dataset length distribution)
@@ -590,103 +572,72 @@ if __name__ == "__main__":
                 if new_stage != current_curriculum_stage:
                     current_curriculum_stage = new_stage
                     max_comp = get_curriculum_max_compressions(next_step, curriculum)
-                    model.set_curriculum(max_comp)
+                    accelerator.unwrap_model(model).set_curriculum(max_comp)
                     train_dataset.update_max_compressions(max_comp)
-                    new_length_dist = get_curriculum_length_distribution(
-                        next_step, curriculum
-                    )
+                    new_length_dist = get_curriculum_length_distribution(next_step, curriculum)
                     train_dataset.update_length_distribution(new_length_dist)
-                    print(
-                        f"\n[Step {next_step}] Curriculum stage {new_stage}: max_comp={max_comp}, "
-                        f"length_dist={new_length_dist}"
-                    )
+                    if is_main:
+                        print(f'\n[Step {next_step}] Curriculum stage {new_stage}: max_comp={max_comp}, '
+                              f'length_dist={new_length_dist}')
 
             batch = next(train_dataloader)
             step = next_step
 
-            with torch.autocast(
-                device_type=config["device"].type,
-                dtype=torch.bfloat16
-                if config["mixed_precision"] == "bf16"
-                else torch.float16,
-                enabled=config["mixed_precision"] != "no",
-            ):
+            with accelerator.autocast():
                 output = model(batch)
 
-            loss = output["loss_action"]
+            loss = output['loss_action']
 
             # Track compressions
-            compression_counts.append(output["num_compressions"])
+            compression_counts.append(output['num_compressions'])
             if len(compression_counts) > 1000:
                 compression_counts.pop(0)
 
             optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(
-                [p for group in optimizer.param_groups for p in group["params"]], 1.0
-            )
-            previous_scale = scaler.get_scale()
-            scaler.step(optimizer)
-            scaler.update()
+            accelerator.backward(loss)
+            accelerator.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
 
-            if scaler.get_scale() >= previous_scale:
+            if not accelerator.optimizer_step_was_skipped:
                 lr_sched.step()
 
             avg_compressions = np.mean(compression_counts) if compression_counts else 0
-            if (
-                step == 1
-                or step % progress_interval == 0
-                or step == config["train_timesteps"]
-            ):
+            if is_main and (step == 1 or step % progress_interval == 0 or step == config['train_timesteps']):
                 pbar.set_postfix(
                     loss=loss.detach().float().item(),
-                    acc=output["acc_action"].detach().float().item(),
-                    n_comp=output["num_compressions"],
-                    avg_comp=f"{avg_compressions:.2f}",
+                    acc=output['acc_action'].detach().float().item(),
+                    n_comp=output['num_compressions'],
+                    avg_comp=f'{avg_compressions:.2f}',
                 )
 
             # Logging
-            if step % config["summary_interval"] == 0:
-                writer.add_scalar("train/loss", loss.item(), step)
-                writer.add_scalar(
-                    "train/loss_action", output["loss_action"].item(), step
-                )
-                writer.add_scalar("train/lr", lr_sched.get_last_lr()[0], step)
-                for group, current_lr in zip(
-                    optimizer.param_groups, lr_sched.get_last_lr()
-                ):
-                    writer.add_scalar(
-                        f"train/lr_{group['group_name']}", current_lr, step
-                    )
-                writer.add_scalar("train/acc_action", output["acc_action"].item(), step)
-                writer.add_scalar(
-                    "train/num_compressions", output["num_compressions"], step
-                )
-                writer.add_scalar("train/avg_compressions", avg_compressions, step)
+            if is_main and step % config['summary_interval'] == 0:
+                writer.add_scalar('train/loss', loss.item(), step)
+                writer.add_scalar('train/loss_action', output['loss_action'].item(), step)
+                writer.add_scalar('train/lr', lr_sched.get_last_lr()[0], step)
+                for group, current_lr in zip(optimizer.param_groups, lr_sched.get_last_lr()):
+                    writer.add_scalar(f"train/lr_{group['group_name']}", current_lr, step)
+                writer.add_scalar('train/acc_action', output['acc_action'].item(), step)
+                writer.add_scalar('train/num_compressions', output['num_compressions'], step)
+                writer.add_scalar('train/avg_compressions', avg_compressions, step)
 
                 if use_curriculum:
                     curr_max = get_curriculum_max_compressions(step, curriculum)
-                    writer.add_scalar(
-                        "train/curriculum_max_compressions",
-                        curr_max if curr_max is not None else -1,
-                        step,
-                    )
-                    writer.add_scalar(
-                        "train/curriculum_stage", current_curriculum_stage, step
-                    )
+                    writer.add_scalar('train/curriculum_max_compressions',
+                                    curr_max if curr_max is not None else -1, step)
+                    writer.add_scalar('train/curriculum_stage', current_curriculum_stage, step)
 
                     # Log length distribution
                     curr_dist = get_curriculum_length_distribution(step, curriculum)
                     for category, prob in curr_dist.items():
-                        writer.add_scalar(f"train/length_dist_{category}", prob, step)
+                        writer.add_scalar(f'train/length_dist_{category}', prob, step)
 
             # Evaluation
-            if step % config["eval_interval"] == 0:
+            if is_main and step % config['eval_interval'] == 0:
                 torch.cuda.empty_cache()
                 model.eval()
                 eval_start_time = datetime.now()
-                print(f"\nEvaluating started at {eval_start_time}")
+                print(f'\nEvaluating started at {eval_start_time}')
 
                 with torch.no_grad():
                     test_loss_action = 0.0
@@ -695,17 +646,17 @@ if __name__ == "__main__":
 
                     for j, test_batch in enumerate(test_dataloader):
                         test_output = model(test_batch)
-                        cnt = len(test_batch["states"])
-                        test_loss_action += test_output["loss_action"].item() * cnt
-                        test_acc_action += test_output["acc_action"].item() * cnt
+                        cnt = len(test_batch['states'])
+                        test_loss_action += test_output['loss_action'].item() * cnt
+                        test_acc_action += test_output['acc_action'].item() * cnt
                         test_cnt += cnt
 
-                writer.add_scalar("test/loss_action", test_loss_action / test_cnt, step)
-                writer.add_scalar("test/acc_action", test_acc_action / test_cnt, step)
+                writer.add_scalar('test/loss_action', test_loss_action / test_cnt, step)
+                writer.add_scalar('test/acc_action', test_acc_action / test_cnt, step)
 
                 eval_end_time = datetime.now()
-                print(f"Evaluating ended at {eval_end_time}")
-                print(f"Elapsed time: {eval_end_time - eval_start_time}")
+                print(f'Evaluating ended at {eval_end_time}')
+                print(f'Elapsed time: {eval_end_time - eval_start_time}')
 
                 # Clean up evaluation tensors
                 del test_output, test_batch
@@ -715,63 +666,54 @@ if __name__ == "__main__":
                 gc.collect()
 
             # In-context evaluation (less frequent)
-            if step % config["gen_interval"] == 0:
+            if is_main and step % config['gen_interval'] == 0:
                 torch.cuda.empty_cache()
                 model.eval()
 
                 with torch.no_grad():
+                    unwrapped = accelerator.unwrap_model(model)
                     cpu_rng_state = torch.get_rng_state()
-                    cuda_rng_states = (
-                        torch.cuda.get_rng_state_all()
-                        if torch.cuda.is_available()
-                        else None
-                    )
-                    train_max_compressions = model.max_compressions
+                    cuda_rng_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+                    train_max_compressions = unwrapped.max_compressions
 
                     try:
                         torch.manual_seed(0)
                         torch.cuda.manual_seed(0)
                         torch.cuda.manual_seed_all(0)
-                        model.set_curriculum(config.get("max_compressions", None))
+                        unwrapped.set_curriculum(config.get('max_compressions', None))
 
-                        eval_output = model.evaluate_in_context(
+                        eval_output = unwrapped.evaluate_in_context(
                             vec_env=envs,
-                            eval_timesteps=config["horizon"] * in_context_eval_episodes,
+                            eval_timesteps=config['horizon'] * in_context_eval_episodes
                         )
                     finally:
-                        model.set_curriculum(train_max_compressions)
+                        unwrapped.set_curriculum(train_max_compressions)
                         torch.set_rng_state(cpu_rng_state)
                         if cuda_rng_states is not None:
                             torch.cuda.set_rng_state_all(cuda_rng_states)
 
-                    mean_reward = eval_output["reward_episode"].mean()
-                    mean_success = eval_output["success"].mean()
-                    final_success_rate = eval_output["success"][:, -1].mean()
-                    total_compressions = eval_output["total_compressions"]
+                    mean_reward = eval_output['reward_episode'].mean()
+                    mean_success = eval_output['success'].mean()
+                    final_success_rate = eval_output['success'][:, -1].mean()
+                    total_compressions = eval_output['total_compressions']
 
                     # Per-environment rewards for detailed tracking
-                    env_rewards = eval_output["reward_episode"].mean(axis=1)
+                    env_rewards = eval_output['reward_episode'].mean(axis=1)
 
-                    writer.add_scalar("eval/mean_reward", mean_reward, step)
-                    writer.add_scalar("eval/mean_success", mean_success, step)
-                    writer.add_scalar(
-                        "eval/final_success_rate", final_success_rate, step
-                    )
-                    writer.add_scalar(
-                        "eval/total_compressions", total_compressions, step
-                    )
+                    writer.add_scalar('eval/mean_reward', mean_reward, step)
+                    writer.add_scalar('eval/mean_success', mean_success, step)
+                    writer.add_scalar('eval/final_success_rate', final_success_rate, step)
+                    writer.add_scalar('eval/total_compressions', total_compressions, step)
                     for env_idx, env_reward in enumerate(env_rewards):
-                        writer.add_scalar(
-                            f"eval/env_{env_idx}_reward", env_reward, step
-                        )
+                        writer.add_scalar(f'eval/env_{env_idx}_reward', env_reward, step)
 
                     print(
-                        f"\nIn-context eval: mean_reward={mean_reward:.3f}, "
-                        f"mean_success={mean_success:.3f}, "
-                        f"final_success_rate={final_success_rate:.3f}, "
-                        f"compressions={total_compressions}"
+                        f'\nIn-context eval: mean_reward={mean_reward:.3f}, '
+                        f'mean_success={mean_success:.3f}, '
+                        f'final_success_rate={final_success_rate:.3f}, '
+                        f'compressions={total_compressions}'
                     )
-                    print(f"Per-env rewards: {env_rewards}")
+                    print(f'Per-env rewards: {env_rewards}')
 
                     # Best model tracking
                     if save_best_model and final_success_rate > best_final_success_rate:
@@ -780,32 +722,28 @@ if __name__ == "__main__":
                         patience_counter = 0
 
                         # Save best model
-                        best_ckpt_path = path.join(config["log_dir"], "best-model.pt")
-                        torch.save(
-                            {
-                                "format": CHECKPOINT_FORMAT,
-                                "step": step,
-                                "config": config,
-                                "model": checkpoint_state_dict(model),
-                                "optimizer": optimizer.state_dict(),
-                                "lr_sched": lr_sched.state_dict(),
-                                "scaler": scaler.state_dict(),
-                                "eval_reward": mean_reward,
-                                "final_success_rate": final_success_rate,
-                            },
-                            best_ckpt_path,
-                        )
+                        best_ckpt_path = path.join(config['log_dir'], 'best-model.pt')
+                        torch.save({
+                            'format': CHECKPOINT_FORMAT,
+                            'step': step,
+                            'config': config,
+                            'model': checkpoint_state_dict(unwrapped),
+                            'optimizer': optimizer.state_dict(),
+                            'lr_sched': lr_sched.state_dict(),
+                            'eval_reward': mean_reward,
+                            'final_success_rate': final_success_rate,
+                        }, best_ckpt_path)
                         print(
-                            f"New best model saved! "
-                            f"final_success_rate={final_success_rate:.3f}, "
-                            f"reward={mean_reward:.3f} at step {step}"
+                            f'New best model saved! '
+                            f'final_success_rate={final_success_rate:.3f}, '
+                            f'reward={mean_reward:.3f} at step {step}'
                         )
                     else:
                         patience_counter += 1
                         print(
-                            f"No improvement. Best final_success_rate: "
-                            f"{best_final_success_rate:.3f} at step {best_step} "
-                            f"(patience: {patience_counter}/{patience})"
+                            f'No improvement. Best final_success_rate: '
+                            f'{best_final_success_rate:.3f} at step {best_step} '
+                            f'(patience: {patience_counter}/{patience})'
                         )
 
                     del eval_output
@@ -817,36 +755,37 @@ if __name__ == "__main__":
             pbar.update(1)
 
             # Save checkpoint
-            if step % config["ckpt_interval"] == 0:
+            if is_main and step % config['ckpt_interval'] == 0:
                 # Remove old checkpoints with error handling
-                ckpt_paths = sorted(glob(path.join(config["log_dir"], "ckpt-*.pt")))
+                ckpt_paths = sorted(glob(path.join(config['log_dir'], 'ckpt-*.pt')))
                 for old_ckpt_path in ckpt_paths:
                     try:
                         os.remove(old_ckpt_path)
                     except OSError:
                         pass  # File may be in use, skip
 
-                new_ckpt_path = path.join(config["log_dir"], f"ckpt-{step}.pt")
+                new_ckpt_path = path.join(config['log_dir'], f'ckpt-{step}.pt')
 
-                torch.save(
-                    {
-                        "format": CHECKPOINT_FORMAT,
-                        "step": step,
-                        "config": config,
-                        "model": checkpoint_state_dict(model),
-                        "optimizer": optimizer.state_dict(),
-                        "lr_sched": lr_sched.state_dict(),
-                        "scaler": scaler.state_dict(),
-                    },
-                    new_ckpt_path,
-                )
-                print(f"\nCheckpoint saved to {new_ckpt_path}")
+                # Get unwrapped model state dict
+                unwrapped_model = accelerator.unwrap_model(model)
+
+                torch.save({
+                    'format': CHECKPOINT_FORMAT,
+                    'step': step,
+                    'config': config,
+                    'model': checkpoint_state_dict(unwrapped_model),
+                    'optimizer': optimizer.state_dict(),
+                    'lr_sched': lr_sched.state_dict(),
+                }, new_ckpt_path)
+                print(f'\nCheckpoint saved to {new_ckpt_path}')
 
     # Cleanup
-    writer.flush()
+    if is_main:
+        writer.flush()
 
     envs.close()
 
-    end_time = datetime.now()
-    print(f"\nTraining ended at {end_time}")
-    print(f"Elapsed time: {end_time - start_time}")
+    if is_main:
+        end_time = datetime.now()
+        print(f'\nTraining ended at {end_time}')
+        print(f'Elapsed time: {end_time - start_time}')

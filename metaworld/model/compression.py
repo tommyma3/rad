@@ -17,7 +17,6 @@ class CrossAttentionLayer(nn.Module):
     Cross-attention layer where queries attend to key-value pairs from context.
     Used in the compression transformer to compress context into query tokens.
     """
-
     def __init__(self, d_model, n_heads, dropout=0.1):
         super().__init__()
         self.d_model = d_model
@@ -49,9 +48,9 @@ class CrossAttentionLayer(nn.Module):
         v = self.v_proj(context)  # (batch, context_len, d_model)
 
         # Reshape for multi-head attention
-        q = rearrange(q, "b n (h d) -> b h n d", h=self.n_heads)
-        k = rearrange(k, "b s (h d) -> b h s d", h=self.n_heads)
-        v = rearrange(v, "b s (h d) -> b h s d", h=self.n_heads)
+        q = rearrange(q, 'b n (h d) -> b h n d', h=self.n_heads)
+        k = rearrange(k, 'b s (h d) -> b h s d', h=self.n_heads)
+        v = rearrange(v, 'b s (h d) -> b h s d', h=self.n_heads)
 
         dropout_p = self.dropout.p if self.training else 0.0
         out = F.scaled_dot_product_attention(
@@ -61,7 +60,7 @@ class CrossAttentionLayer(nn.Module):
             dropout_p=dropout_p,
             is_causal=False,
         )
-        out = rearrange(out, "b h n d -> b n (h d)")
+        out = rearrange(out, 'b h n d -> b n (h d)')
         out = self.out_proj(out)
 
         return out
@@ -72,14 +71,11 @@ class CompressionTransformerLayer(nn.Module):
     Single layer of the compression transformer.
     Consists of: Self-Attention -> Cross-Attention -> FFN
     """
-
     def __init__(self, d_model, n_heads, dim_feedforward, dropout=0.1):
         super().__init__()
 
         # Self-attention among query tokens
-        self.self_attn = nn.MultiheadAttention(
-            d_model, n_heads, dropout=dropout, batch_first=True
-        )
+        self.self_attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
         self.self_attn_norm = nn.LayerNorm(d_model)
 
         # Cross-attention: queries attend to context
@@ -132,17 +128,7 @@ class CompressionTransformer(nn.Module):
     - Multiple layers of [Self-Attention -> Cross-Attention -> FFN]
     - Output: latent tokens that represent compressed information
     """
-
-    def __init__(
-        self,
-        d_model,
-        n_heads,
-        n_layers,
-        n_compress_tokens,
-        dim_feedforward=None,
-        dropout=0.1,
-        max_context_length=2048,
-    ):
+    def __init__(self, d_model, n_heads, n_layers, n_compress_tokens, dim_feedforward=None, dropout=0.1, max_context_length=2048):
         super().__init__()
 
         self.d_model = d_model
@@ -152,23 +138,17 @@ class CompressionTransformer(nn.Module):
             dim_feedforward = d_model * 4
 
         # Learnable compression query tokens
-        self.compress_queries = nn.Parameter(
-            torch.randn(1, n_compress_tokens, d_model) * 0.02
-        )
+        self.compress_queries = nn.Parameter(torch.randn(1, n_compress_tokens, d_model) * 0.02)
 
         # Positional embedding for context (will be added to input)
         self.max_context_length = max_context_length
-        self.context_pos_embedding = nn.Parameter(
-            torch.randn(1, self.max_context_length, d_model) * 0.02
-        )
+        self.context_pos_embedding = nn.Parameter(torch.randn(1, self.max_context_length, d_model) * 0.02)
 
         # Compression layers
-        self.layers = nn.ModuleList(
-            [
-                CompressionTransformerLayer(d_model, n_heads, dim_feedforward, dropout)
-                for _ in range(n_layers)
-            ]
-        )
+        self.layers = nn.ModuleList([
+            CompressionTransformerLayer(d_model, n_heads, dim_feedforward, dropout)
+            for _ in range(n_layers)
+        ])
 
         # Final layer norm
         self.final_norm = nn.LayerNorm(d_model)
@@ -209,16 +189,7 @@ class ReconstructionDecoder(nn.Module):
 
     Architecture: Transformer decoder with cross-attention to latent tokens.
     """
-
-    def __init__(
-        self,
-        d_model,
-        n_heads,
-        n_layers,
-        max_seq_length,
-        dim_feedforward=None,
-        dropout=0.1,
-    ):
+    def __init__(self, d_model, n_heads, n_layers, max_seq_length, dim_feedforward=None, dropout=0.1):
         super().__init__()
 
         self.d_model = d_model
@@ -230,17 +201,13 @@ class ReconstructionDecoder(nn.Module):
             dim_feedforward = d_model * 4
 
         # Learnable position queries for reconstruction
-        self.position_queries = nn.Parameter(
-            torch.randn(1, self.max_seq_length, d_model) * 0.02
-        )
+        self.position_queries = nn.Parameter(torch.randn(1, self.max_seq_length, d_model) * 0.02)
 
         # Decoder layers
-        self.layers = nn.ModuleList(
-            [
-                ReconstructionDecoderLayer(d_model, n_heads, dim_feedforward, dropout)
-                for _ in range(n_layers)
-            ]
-        )
+        self.layers = nn.ModuleList([
+            ReconstructionDecoderLayer(d_model, n_heads, dim_feedforward, dropout)
+            for _ in range(n_layers)
+        ])
 
         # Final layer norm
         self.final_norm = nn.LayerNorm(d_model)
@@ -260,9 +227,7 @@ class ReconstructionDecoder(nn.Module):
 
         # Validate target_length doesn't exceed max_seq_length
         if target_length > self.max_seq_length:
-            raise ValueError(
-                f"target_length ({target_length}) exceeds max_seq_length ({self.max_seq_length})"
-            )
+            raise ValueError(f"target_length ({target_length}) exceeds max_seq_length ({self.max_seq_length})")
 
         # Use position queries up to target length
         queries = self.position_queries[:, :target_length, :].expand(batch_size, -1, -1)
@@ -282,14 +247,11 @@ class ReconstructionDecoderLayer(nn.Module):
     Single layer of the reconstruction decoder.
     Similar to CompressionTransformerLayer but queries attend to latent tokens.
     """
-
     def __init__(self, d_model, n_heads, dim_feedforward, dropout=0.1):
         super().__init__()
 
         # Self-attention among reconstruction queries
-        self.self_attn = nn.MultiheadAttention(
-            d_model, n_heads, dropout=dropout, batch_first=True
-        )
+        self.self_attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
         self.self_attn_norm = nn.LayerNorm(d_model)
 
         # Cross-attention: queries attend to latent tokens

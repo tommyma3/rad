@@ -32,14 +32,14 @@ class HistoryLoggerCallback(BaseCallback):
 
         # For Meta-world: obs[:, dim_obs:2*dim_obs] is the previous state, obs[:, :dim_obs] is current
         # Observation contains: current_obs (dim_obs), previous_obs (dim_obs), previous_action (4), goal (if any)
-        self.states.append(new_obs[:, list(range(self.dim_obs, 2 * self.dim_obs))])
+        self.states.append(new_obs[:, list(range(self.dim_obs, 2*self.dim_obs))])
         self.next_states.append(new_obs[:, list(range(self.dim_obs))])
 
         # Handle infos - can be list or single dict
-        infos = self.locals["infos"]
+        infos = self.locals['infos']
         if isinstance(infos, dict):
             infos = [infos]
-        success = [info.get("success", False) for info in infos]
+        success = [info.get('success', False) for info in infos]
         self.success.append(success)
         self.episode_success.append(success)
 
@@ -70,21 +70,21 @@ class HistoryLoggerCallback(BaseCallback):
         # Check if episode is done
         if dones[0] if isinstance(dones, np.ndarray) else dones:
             mean_reward = np.mean(np.mean(self.episode_rewards, axis=0))
-            self.logger.record("rollout/mean_reward", mean_reward)
+            self.logger.record('rollout/mean_reward', mean_reward)
             self.episode_rewards = []
 
             mean_success_rate = np.mean((np.sum(self.episode_success, axis=0) > 0.0))
-            self.logger.record("rollout/mean_success_rate", mean_success_rate)
+            self.logger.record('rollout/mean_success_rate', mean_success_rate)
             self.episode_success = []
 
         return True
 
     def _on_training_end(self):
         self.history[self.env_idx] = {
-            "states": np.array(self.states, dtype=np.float32),
-            "actions": np.array(self.actions, dtype=np.float32),
-            "rewards": np.array(self.rewards, dtype=np.float32),
-            "next_states": np.array(self.next_states, dtype=np.float32),
-            "dones": np.array(self.dones, dtype=np.bool_),
-            "success": np.array(self.success, dtype=np.float32),
+            'states': np.array(self.states, dtype=np.float32),
+            'actions': np.array(self.actions, dtype=np.float32),
+            'rewards': np.array(self.rewards, dtype=np.float32),
+            'next_states': np.array(self.next_states, dtype=np.float32),
+            'dones': np.array(self.dones, dtype=np.bool_),
+            'success': np.array(self.success, dtype=np.float32)
         }
